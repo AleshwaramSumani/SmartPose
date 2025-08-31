@@ -1,139 +1,102 @@
-import copy
-import numpy as np
 import cv2
-from glob import glob
 import os
 import argparse
-import json
+import numpy as np
 
-# video file processing setup
-# from: https://stackoverflow.com/a/61927951
-import argparse
-import subprocess
-import sys
-from pathlib import Path
-from typing import NamedTuple
-
-
-class FFProbeResult(NamedTuple):
-    return_code: int
-    json: str
-    error: str
-
-
-def ffprobe(file_path) -> FFProbeResult:
-    command_array = ["ffprobe",
-                     "-v", "quiet",
-                     "-print_format", "json",
-                     "-show_format",
-                     "-show_streams",
-                     file_path]
-    result = subprocess.run(command_array, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
-    return FFProbeResult(return_code=result.returncode,
-                         json=result.stdout,
-                         error=result.stderr)
-
-
-# openpose setup
-from src import model
-from src import util
+# --- OpenPose-related imports ---
 from src.body import Body
-from src.hand import Hand
+from src.util import draw_bodypose
 
-body_estimation = Body('model/body_pose_model.pth')
-hand_estimation = Hand('model/hand_pose_model.pth')
+def process_video_final(video_path: str, output_path: str, display_height: int = 720):
+    """
+    This function processes a video file to detect and draw body poses.
+    - It is optimized for CPU execution.
+    - It provides a live, resizable preview window.
+    - It can be stopped at any time by pressing 'q', saving a valid video of the progress.
 
-def process_frame(frame, body=True, hands=True):
-    canvas = copy.deepcopy(frame)
-    if body:
-        candidate, subset = body_estimation(frame)
-        canvas = util.draw_bodypose(canvas, candidate, subset)
-    if hands:
-        hands_list = util.handDetect(candidate, subset, frame)
-        all_hand_peaks = []
-        for x, y, w, is_left in hands_list:
-            peaks = hand_estimation(frame[y:y+w, x:x+w, :])
-            peaks[:, 0] = np.where(peaks[:, 0]==0, peaks[:, 0], peaks[:, 0]+x)
-            peaks[:, 1] = np.where(peaks[:, 1]==0, peaks[:, 1], peaks[:, 1]+y)
-            all_hand_peaks.append(peaks)
-        canvas = util.draw_handpose(canvas, all_hand_peaks)
-    return canvas
+    Args:
+        video_path (str): The path to the input video file.
+        output_path (str): The path where the processed video will be saved.
+        display_height (int): The desired height in pixels for the preview window.
+    """
+    # 1. --- SETUP ---
+    print("Loading the body pose estimation model...")
+    body_estimation = Body('model/body_pose_model.pth')
+    print("Model loaded successfully.")
 
-# writing video with ffmpeg because cv2 writer failed
-# https://stackoverflow.com/questions/61036822/opencv-videowriter-produces-cant-find-starting-number-error
-import ffmpeg
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        print(f"Error: Could not open video file at '{video_path}'")
+        return
 
-# open specified video
-parser = argparse.ArgumentParser(
-        description="Process a video annotating poses detected.")
-parser.add_argument('file', type=str, help='Video file location to process.')
-parser.add_argument('--no_hands', action='store_true', help='No hand pose')
-parser.add_argument('--no_body', action='store_true', help='No body pose')
-args = parser.parse_args()
-video_file = args.file
-cap = cv2.VideoCapture(video_file)
+    frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    fps = int(cap.get(cv2.CAP_PROP_FPS))
 
-# get video file info
-ffprobe_result = ffprobe(args.file)
-info = json.loads(ffprobe_result.json)
-videoinfo = [i for i in info["streams"] if i["codec_type"] == "video"][0]
-input_fps = videoinfo["avg_frame_rate"]
-# input_fps = float(input_fps[0])/float(input_fps[1])
-input_pix_fmt = videoinfo["pix_fmt"]
-input_vcodec = videoinfo["codec_name"]
+    # --- NEW: Calculate the dimensions for the small display window ---
+    # We maintain the aspect ratio of the video.
+    display_width = int((display_height / frame_height) * frame_width)
 
-# define a writer object to write to a movidified file
-postfix = info["format"]["format_name"].split(",")[0]
-output_file = ".".join(video_file.split(".")[:-1])+".processed." + postfix
+    fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+    # The writer still uses the ORIGINAL full resolution (frame_width, frame_height).
+    writer = cv2.VideoWriter(output_path, fourcc, fps, (frame_width, frame_height))
+    
+    print(f"Original video resolution: {frame_width}x{frame_height}")
+    print(f"Live preview window size: {display_width}x{display_height}")
+    print(f"Output video will be saved to: {output_path}")
+    print("--- Starting video processing ---")
+    print("Press 'q' in the preview window to stop early.")
+
+    try:
+        frame_count = 0
+        while cap.isOpened():
+            ret, frame = cap.read()
+            if not ret:
+                print("\nEnd of video reached.")
+                break
+
+            frame_count += 1
+            print(f"Processing frame: {frame_count}", end='\r')
+
+            # 2. --- PROCESS & DRAW ---
+            candidate, subset = body_estimation(frame)
+            # The canvas is at FULL resolution.
+            canvas = draw_bodypose(frame, candidate, subset)
+
+            # 3. --- RESIZE FOR DISPLAY ---
+            # --- NEW: Create a smaller copy of the canvas just for the preview ---
+            # We use INTER_AREA interpolation for shrinking, as it's generally the best.
+            display_frame = cv2.resize(canvas, (display_width, display_height), interpolation=cv2.INTER_AREA)
+
+            # 4. --- DISPLAY & SAVE ---
+            # --- MODIFIED: Show the smaller 'display_frame' instead of the full 'canvas' ---
+            cv2.imshow('Live Pose Estimation (Small Preview)', display_frame)
+
+            # --- IMPORTANT: Write the original full-resolution 'canvas' to the file ---
+            writer.write(canvas)
+
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                print("\n'q' key pressed. Stopping processing.")
+                break
+
+    finally:
+        # 5. --- CLEANUP ---
+        print("\nReleasing resources and finalizing video...")
+        cap.release()
+        writer.release()
+        cv2.destroyAllWindows()
+        print(f"Processing finished. Video saved successfully to {output_path}")
 
 
-class Writer():
-    def __init__(self, output_file, input_fps, input_framesize, input_pix_fmt,
-                 input_vcodec):
-        if os.path.exists(output_file):
-            os.remove(output_file)
-        self.ff_proc = (
-            ffmpeg
-            .input('pipe:',
-                   format='rawvideo',
-                   pix_fmt="bgr24",
-                   s='%sx%s'%(input_framesize[1],input_framesize[0]),
-                   r=input_fps)
-            .output(output_file, pix_fmt=input_pix_fmt, vcodec=input_vcodec)
-            .overwrite_output()
-            .run_async(pipe_stdin=True)
-        )
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="A robust, CPU-optimized script for video pose estimation with a resizable live preview.")
+    parser.add_argument('video_file', type=str, help='Path to the input video file (e.g., "my_video.mp4").')
+    parser.add_argument('--output', type=str, default='output_posed_video.mp4', help='Path for the output video file.')
+    # --- NEW: Add an argument to control the preview window size ---
+    parser.add_argument('--preview-height', type=int, default=720, help='Set the height of the preview window (e.g., 540).')
+    args = parser.parse_args()
 
-    def __call__(self, frame):
-        self.ff_proc.stdin.write(frame.tobytes())
-
-    def close(self):
-        self.ff_proc.stdin.close()
-        self.ff_proc.wait()
-
-
-writer = None
-while(cap.isOpened()):
-    ret, frame = cap.read()
-    if frame is None:
-        break
-
-    posed_frame = process_frame(frame, body=not args.no_body,
-                                       hands=not args.no_hands)
-
-    if writer is None:
-        input_framesize = posed_frame.shape[:2]
-        writer = Writer(output_file, input_fps, input_framesize, input_pix_fmt,
-                        input_vcodec)
-
-    cv2.imshow('frame', posed_frame)
-
-    # write the frame
-    writer(posed_frame)
-
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        break
-
-cap.release()
-writer.close()
-cv2.destroyAllWindows()
+    if not os.path.exists(args.video_file):
+        print(f"Error: The file '{args.video_file}' was not found.")
+    else:
+        process_video_final(args.video_file, args.output, args.preview_height)
